@@ -1,0 +1,296 @@
+<!--
+  Flag-file driven audio host.  Two independent Windows Media Player jobs:
+
+    //JOB:Music   one track at a time, launched fresh by :newSong
+    //JOB:Sfx     preloaded effect players, driven by flag files
+
+  Both are asked to exit by file rather than by taskkill, so nothing else
+  on the machine gets caught in the cleanup.
+
+  No <?xml?> declaration and no CDATA, deliberately, and it is strictly one
+  or the other.  With a declaration WSH parses as strict XML and the script
+  MUST be wrapped in CDATA, because every < and & in it is otherwise illegal
+  markup.  Without one WSH uses its lenient parser, which leaves < and & alone
+  but does not understand CDATA either, so the markers reach JScript as
+  source
+  and it dies on them.  This is the lenient form, which is what the script ran
+  as when it lived inside a single batch file.
+-->
+<package>
+  <job id="Sfx">
+    <script language="JScript">
+      // args: 0 = control dir, 1 = volume 0-100, 2 = stop file,
+      //       3.. = "name=absolute\path.wav" pairs to preload
+      var args = WScript.Arguments;
+      var ctrl = args(0);
+
+      var vol = parseInt(args(1), 10);
+      if (isNaN(vol)) vol = 100;
+      if (vol < 0)    vol = 0;
+      if (vol > 100)  vol = 100;
+
+      var stopPath = args(2);
+      var fso = new ActiveXObject("Scripting.FileSystemObject");
+
+      // ------------------------------------------------------------------
+      // Preload.  Assigning URL is the expensive part -- it opens the file
+      // and decodes into a buffer.  Do it once, now, while nobody is
+      // listening.  After this, playing is a rewind and a play call on a
+      // buffer already sitting in memory, which is fast enough to live
+      // inside a 60fps loop.
+      // ------------------------------------------------------------------
+      var players = {};
+      var names   = [];
+      for (var i = 3; i < args.length; i++) {
+        var eq = args(i).indexOf("=");
+        if (eq < 1) continue;
+        var name = args(i).substring(0, eq);
+        var path = args(i).substring(eq + 1);
+        if (!fso.FileExists(path)) continue;
+
+        var pl = new ActiveXObject("WMPlayer.OCX.7");
+        pl.settings.autoStart = false;
+        pl.settings.setMode("loop", false);
+        pl.settings.volume = vol;
+        pl.URL = path;
+        players[name] = pl;
+
+        // preview is driven per play at whatever level the caller asks for,
+        // so it stays out of names[] and out of the global volume sweep
+        if (name !== "preview") names.push(name);
+      }
+
+      function setVolume(v) {
+        if (isNaN(v)) return;
+        if (v < 0)   v = 0;
+        if (v > 100) v = 100;
+        vol = v;
+        for (var k = 0; k < names.length; k++) {
+          try { players[names[k]].settings.volume = vol; } catch (e) {}
+        }
+      }
+
+      WScript.Sleep(400);   // let the decodes settle
+
+      // ------------------------------------------------------------------
+      // Poll loop.  8ms is under half a frame at 60fps, so a hit lands in
+      // the same frame it happened.  Sleep is a real sleep, not a spin.
+      // ------------------------------------------------------------------
+      var running = true;
+      var missing = 0;
+      while (running) {
+
+        // If the control directory has been removed then the game is gone --
+        // either it was killed without ever writing a stop file, or a later
+        // launch swept us up as a leftover.  The batch side clears stale control
+        // dirs on startup, so that sweep doubles as the reaper for any
+        // orphan this check then shuts down.  ~0.5s of absence before we act,
+        // so a transient filesystem hiccup cannot kill a live server.
+        if (!fso.FolderExists(ctrl)) {
+          if (++missing > 60) break;
+        } else missing = 0;
+
+        if (fso.FileExists(stopPath)) {
+          try { fso.DeleteFile(stopPath); } catch (e) {}
+          break;
+        }
+
+        // volume changes arrive the same way sounds do, as a file
+        var volFile = ctrl + "\\_vol";
+        if (fso.FileExists(volFile)) {
+          try {
+            var fh = fso.OpenTextFile(volFile, 1);
+            var line = fh.AtEndOfStream ? "" : fh.ReadLine();
+            fh.Close();
+            fso.DeleteFile(volFile);
+            setVolume(parseInt(line, 10));
+          } catch (e) {}
+        }
+
+        // The preview flag carries its own level as file contents.  Read it,
+        // apply it to the preview player alone, tick.  Everything else stays
+        // on the zero byte fast path.
+        var pvFile = ctrl + "\\preview";
+        if (fso.FileExists(pvFile) && players["preview"]) {
+          var pv = -1;
+          try {
+            var pfh = fso.OpenTextFile(pvFile, 1);
+            pv = pfh.AtEndOfStream ? -1 : parseInt(pfh.ReadLine(), 10);
+            pfh.Close();
+            fso.DeleteFile(pvFile);
+          } catch (e) { pv = -1; }
+          if (!isNaN(pv) && pv >= 0) {
+            if (pv > 100) pv = 100;
+            try {
+              players["preview"].settings.volume = pv;
+              players["preview"].controls.currentPosition = 0;
+              players["preview"].controls.play();
+            } catch (e) {}
+          }
+        }
+
+        for (var n = 0; n < names.length; n++) {
+          var flag = ctrl + "\\" + names[n];
+          if (!fso.FileExists(flag)) continue;
+
+          // delete first, play second.  if the delete throws because the
+          // batch side still has the handle open, skip and catch it 8ms
+          // later rather than playing the same hit twice.
+          try { fso.DeleteFile(flag); } catch (e) { continue; }
+
+          try {
+            var pl = players[names[n]];
+            pl.controls.currentPosition = 0;
+            pl.controls.play();
+          } catch (e) {}
+        }
+
+        WScript.Sleep(8);
+      }
+
+      for (var n = 0; n < names.length; n++) {
+        try { players[names[n]].controls.stop(); } catch (e) {}
+      }
+    </script>
+  </job>
+  <job id="Music">
+    <script language="JScript">
+      var args = WScript.Arguments;
+      // 0 = mode (unused now, the playlist always advances)
+      // 1 = starting file   2 = volume 0-100 (optional)
+      var vol = 100;
+      if (args.length > 2) {
+        vol = parseInt(args(2), 10);
+        if (isNaN(vol)) vol = 100;
+        if (vol < 0)    vol = 0;
+        if (vol > 100)  vol = 100;
+      }
+      // 3 = marker path prefix   4 = the generation we were born as
+      // 5 = sfx control dir, watched only so a hard kill cannot orphan us
+      //
+      // The batch bumps a counter every time it wants a different song (or
+      // silence) and drops a zero byte marker for the new number.  We are
+      // retired the moment the marker after ours exists.  Nothing is deleted
+      // and nothing is consumed, so a change meant for the player being
+      // replaced can never be swallowed by the player replacing it -- it is
+      // a fact on disk that we and every other player read identically, and
+      // it stays true no matter who looks first or how late we booted.
+      var genPath = (args.length > 3) ? args(3) : "";
+      var myGen   = (args.length > 4) ? parseInt(args(4), 10) : 0;
+      var ctrl    = (args.length > 5) ? args(5) : "";
+      var fso = new ActiveXObject("Scripting.FileSystemObject");
+      var gone = 0;
+
+      // The batch writes _mstate (1 playing, 0 paused) and _mvol into the
+      // same control dir the Sfx job uses for _vol.  We only ever read,
+      // and nothing is consumed, so the state survives a track change and
+      // a freshly launched player picks up the current setting on its own.
+      //
+      // On a read failure the CALLER'S current value comes back, not a
+      // default: the batch rewrites these with a redirect, so a poll that
+      // lands mid write must not be read as "unpause".
+      function ctrlNum(name, now) {
+        if (!ctrl.length) return now;
+        try {
+          var p = ctrl + "\\" + name;
+          if (!fso.FileExists(p)) return now;
+          var f = fso.OpenTextFile(p, 1);
+          var s = f.ReadLine();
+          f.Close();
+          var n = parseInt(s, 10);
+          return isNaN(n) ? now : n;
+        } catch (e) { return now; }
+      }
+
+      var curVol = vol;
+      var playing = 1;
+      function pollCtrl(player) {
+        var v = ctrlNum("_mvol", curVol);
+        if (v != curVol) {
+          curVol = v;
+          try { player.settings.volume = curVol; } catch (e) {}
+        }
+        var s = ctrlNum("_mstate", playing);
+        if (s != playing) {
+          playing = s;
+          try {
+            if (playing) player.controls.play();
+            else         player.controls.pause();
+          } catch (e) {}
+        }
+      }
+
+      function retired() {
+        if (!genPath.length || isNaN(myGen)) return false;
+        try {
+          if (fso.FileExists(genPath + (myGen + 1) + ".gen")) return true;
+        } catch (e) {}
+        // Nobody will ever write that marker if the game was killed rather
+        // than closed, so fall back on the sfx control dir the same way the
+        // Sfx job does, and shut up rather than play over a dead console.
+        if (ctrl.length) {
+          try {
+            if (!fso.FolderExists(ctrl)) { if (++gone > 60) return true; }
+            else gone = 0;
+          } catch (e) {}
+        }
+        return false;
+      }
+      // every mp3 beside the starting track, so a finished song rolls into
+      // the next one instead of looping the same file all session
+      var tracks = [];
+      var e = new Enumerator(fso.GetFolder(".").Files);
+      for (; !e.atEnd(); e.moveNext()) {
+        var nm = e.item().Name;
+        if (/\.mp3$/i.test(nm)) tracks.push(nm);
+      }
+      if (!tracks.length) tracks.push(args(1));
+
+      var idx = 0;
+      for (var t = 0; t < tracks.length; t++) {
+        if (tracks[t].toLowerCase() == args(1).toLowerCase()) idx = t;
+      }
+
+      var player = new ActiveXObject("WMPlayer.OCX.7");
+      player.settings.autoStart = false;
+      player.settings.setMode("loop", false);
+
+      var running = true;
+      while (running) {
+        // Before opening anything, not after.  Starting up already costs a
+        // few hundred ms, which is long enough for the key to have been
+        // pressed again, and a player that checks after hitting play emits
+        // the burst of audio it was launched too late to be allowed.
+        if (retired()) break;
+
+        player.URL = tracks[idx];
+        curVol  = ctrlNum("_mvol", vol);
+        playing = ctrlNum("_mstate", 1);
+        player.settings.volume = curVol;
+        player.controls.play();
+        if (!playing) { try { player.controls.pause(); } catch (e) {} }
+
+        var waited = 0;
+        while (player.playState != 3 && player.playState != 8 &&
+               player.playState != 2 && waited < 5000) {
+          if (retired()) { running = false; break; }
+          pollCtrl(player);
+          WScript.Sleep(50);
+          waited += 50;
+        }
+        while (running && (player.playState != 1 || !playing)) {
+          if (retired()) { running = false; break; }
+          pollCtrl(player);
+          WScript.Sleep(100);
+        }
+
+        // a track that will not open would otherwise spin this loop flat out
+        if (running) {
+          idx = (idx + 1) % tracks.length;
+          WScript.Sleep(200);
+        }
+      }
+      try { player.controls.stop(); } catch (e) {}
+    </script>
+  </job>
+</package>
